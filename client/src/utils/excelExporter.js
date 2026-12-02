@@ -52,16 +52,20 @@ function buildFullKeterangan({
   status,
   totalIngredients,
   addedList = [],
+  updatedList = [],
   skippedList = [],
   excludedList = [],
   failedList = [],
+  extraWebList = [],
+  duplicateWebList = [],
 }) {
   const lines = [
     `${menuNo ? `${menuNo} - ` : ''}${menuName}`,
     safeText(status, 'Status Tidak Diketahui'),
     `Total Bahan di JSON: ${totalIngredients || 0}`,
     `Berhasil Ditambahkan: ${addedList.length}`,
-    `Dilewati (Sudah Ada): ${skippedList.length}`,
+    `Berhasil Diedit (Gramasi): ${updatedList.length}`,
+    `Dilewati (Sudah Ada/Sesuai): ${skippedList.length}`,
     `Dilewati (Exclude): ${excludedList.length}`,
   ];
 
@@ -73,12 +77,24 @@ function buildFullKeterangan({
     lines.push(`Bahan yang sudah ada sebelumnya di ESB (dilewati): ${skippedList.join(', ')}`);
   }
 
+  if (updatedList.length > 0) {
+    lines.push(`✏️ Bahan yang berhasil diedit / diperbarui Gramasinya (${updatedList.length}): ${updatedList.join(', ')}`);
+  }
+
   if (addedList.length > 0) {
     lines.push(`✓ Bahan yang baru berhasil ditambahkan (${addedList.length}): ${addedList.join(', ')}`);
   }
 
+  if (duplicateWebList.length > 0) {
+    lines.push(`⚠️ Peringatan Bahan DOUBLE di ESB (${duplicateWebList.length}): ${duplicateWebList.join(', ')}`);
+  }
+
+  if (extraWebList.length > 0) {
+    lines.push(`🔍 Item di ESB tapi TIDAK ADA di JSON (${extraWebList.length}): ${extraWebList.join(', ')}`);
+  }
+
   if (failedList.length > 0) {
-    lines.push(`❌ Bahan Gagal (${failedList.length}): ${failedList.join('; ')}`);
+    lines.push(`❌ Tidak Dimasukkan / Gagal (${failedList.length}): ${failedList.join('; ')}`);
   }
 
   return lines.join('\n');
@@ -194,6 +210,17 @@ const COMMON_EXCEL_STYLES = `
     <Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#86EFAC"/>
    </Borders>
   </Style>
+  <Style ss:ID="InfoStatus">
+   <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#0369A1"/>
+   <Interior ss:Color="#E0F2FE" ss:Pattern="Solid"/>
+   <Alignment ss:Horizontal="Center" ss:Vertical="Center"/>
+   <Borders>
+    <Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#BAE6FD"/>
+    <Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#BAE6FD"/>
+    <Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#BAE6FD"/>
+    <Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#BAE6FD"/>
+   </Borders>
+  </Style>
   <Style ss:ID="WarningStatus">
    <Font ss:FontName="Calibri" ss:Size="10" ss:Bold="1" ss:Color="#B45309"/>
    <Interior ss:Color="#FEF3C7" ss:Pattern="Solid"/>
@@ -229,6 +256,19 @@ const COMMON_EXCEL_STYLES = `
   </Style>
  </Styles>`;
 
+export function resolveStatusStyle(status) {
+  if (!status) return 'NeutralStatus';
+  const s = String(status);
+  if (s === 'Success') return 'SuccessStatus';
+  if (s.includes('Qty Beda')) return 'WarningStatus';
+  if (s.includes('Sesuai') || s === 'Completed (All Items Exist/Excluded)' || s === 'Completed (All Items Exist)' || s.includes('Exist') || s.includes('Completed')) {
+    return 'InfoStatus';
+  }
+  if (s === 'Partial Success') return 'WarningStatus';
+  if (s === 'Dry Run Completed') return 'InfoStatus';
+  return 'FailedStatus';
+}
+
 /**
  * Ekspor Laporan Hasil Injeksi Terakhir ke format Excel Multi-Sheet (.xls)
  * Memuat 4 sheet terpisah:
@@ -256,8 +296,7 @@ export function exportReportToExcel(report) {
   let skippedCounter = 0;
 
   report.results.forEach((res, idx) => {
-    const isSuccess = res.status === 'Success' || res.status === 'Partial Success' || res.status === 'Dry Run Completed';
-    const statusStyle = isSuccess ? 'SuccessStatus' : 'FailedStatus';
+    const statusStyle = resolveStatusStyle(res.status);
     const menuNo = res.menuNo ? `#${res.menuNo}` : '';
     const menuName = safeText(res.menuName, 'Tanpa Nama');
     const menuDisplayName = safeText(res.menuDisplayName, menuName);
@@ -270,8 +309,23 @@ export function exportReportToExcel(report) {
       return qty !== undefined && qty !== null ? `${name} (${qty} ${unit})`.trim() : name;
     });
 
+    const updatedList = (res.updatedIngredients || []).map((b) => {
+      const name = safeText(b.bahan || b.item, 'Bahan');
+      return `${name} (${b.oldQty ?? '-'} -> ${b.newQty} ${safeText(b.satuan, '')})`.trim();
+    });
+
     const excludedList = (res.excludedIngredients || []).map((b) => safeText(b.bahan || b.item, 'Bahan'));
-    const skippedList = (res.skippedIngredients || []).map((b) => safeText(b.bahan || b.item, 'Bahan'));
+    const skippedList = (res.skippedIngredients || []).map((b) => {
+      const name = safeText(b.bahan || b.item, 'Bahan');
+      if (b.webQty !== undefined && b.webQty !== null) {
+        if (b.isQtySame) {
+          return `${name} (Qty Sesuai: ${b.webQty} ${safeText(b.webUom || b.satuan, '')})`.trim();
+        } else {
+          return `${name} (⚠️ Qty Beda: ESB ${b.webQty} != JSON ${b.gramasi ?? b.qty} ${safeText(b.satuan, '')})`.trim();
+        }
+      }
+      return name;
+    });
     const failedList = (res.failedIngredients || []).map((b) => {
       const name = safeText(b.bahan || b.item, 'Bahan');
       const err = safeText(b.error || b.alasan, 'Gagal diproses');
@@ -279,9 +333,13 @@ export function exportReportToExcel(report) {
     });
 
     const addedListStr = addedList.length > 0 ? addedList.join(', ') : '-';
+    const updatedListStr = updatedList.length > 0 ? updatedList.join(', ') : '-';
     const excludedListStr = excludedList.length > 0 ? excludedList.join(', ') : '-';
     const skippedListStr = skippedList.length > 0 ? skippedList.join(', ') : '-';
     const failedListStr = failedList.length > 0 ? failedList.join('; ') : '-';
+
+    const extraWebList = (res.extraWebItems || []).map((e) => `${safeText(e.bahan, 'Item')} (${e.qty ?? '-'} ${safeText(e.satuan, '')})`.trim());
+    const duplicateWebList = (res.duplicateWebItems || []).map((d) => `${safeText(d.bahan, 'Item')} (${d.count}x)`);
 
     const fullKeterangan = buildFullKeterangan({
       menuNo,
@@ -289,9 +347,12 @@ export function exportReportToExcel(report) {
       status: res.status,
       totalIngredients,
       addedList,
+      updatedList,
       skippedList,
       excludedList,
       failedList,
+      extraWebList,
+      duplicateWebList,
     });
 
     // Baris Sheet 1: Ringkasan
@@ -314,7 +375,29 @@ export function exportReportToExcel(report) {
       <Cell ss:StyleID="CellStyleWrap"><Data ss:Type="String">${escapeXml(fullKeterangan)}</Data></Cell>
     </Row>`;
 
-    // Baris Sheet 2: Bahan yang Berhasil Ditambahkan
+    // Baris Sheet 2: Bahan yang Berhasil Ditambahkan & Diperbarui
+    if (res.updatedIngredients && res.updatedIngredients.length > 0) {
+      res.updatedIngredients.forEach((item) => {
+        addedCounter++;
+        const bName = safeText(item.bahan || item.item, '-');
+        const bQty = Number(item.newQty) || 0;
+        const bUnit = safeText(item.satuan, '-');
+        const oldQ = item.oldQty ?? '-';
+
+        addedRowsXml += `
+        <Row ss:Height="18">
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="Number">${addedCounter}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
+          <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
+          <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="Number">${bQty}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="InfoStatus"><Data ss:Type="String">✏️ Qty Diperbarui</Data></Cell>
+          <Cell ss:StyleID="CellStyle"><Data ss:Type="String">Gramasi diedit dari ${oldQ} menjadi ${bQty} ${bUnit}</Data></Cell>
+        </Row>`;
+      });
+    }
+
     if (res.addedIngredients && res.addedIngredients.length > 0) {
       res.addedIngredients.forEach((item) => {
         addedCounter++;
@@ -364,6 +447,8 @@ export function exportReportToExcel(report) {
       res.excludedIngredients.forEach((item) => {
         skippedCounter++;
         const bName = safeText(item.bahan || item.item, '-');
+        const bTargetQty = item.gramasi ?? item.qty;
+        const bUnit = safeText(item.satuan || item.unit, '-');
         const bReason = safeText(item.alasan, 'Dilewati karena masuk dalam daftar aturan Exclude');
 
         skippedRowsXml += `
@@ -372,6 +457,10 @@ export function exportReportToExcel(report) {
           <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">-</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bTargetQty !== undefined && bTargetQty !== null && !isNaN(bTargetQty) ? 'Number' : 'String'}">${bTargetQty !== undefined && bTargetQty !== null ? escapeXml(String(bTargetQty)) : '-'}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="WarningStatus"><Data ss:Type="String">🛡️ Excluded</Data></Cell>
           <Cell ss:StyleID="WarningStatus"><Data ss:Type="String">🛡️ Excluded</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bReason)}</Data></Cell>
         </Row>`;
@@ -382,6 +471,12 @@ export function exportReportToExcel(report) {
       res.skippedIngredients.forEach((item) => {
         skippedCounter++;
         const bName = safeText(item.bahan || item.item, '-');
+        const bWebQty = item.webQty !== undefined && item.webQty !== null ? item.webQty : '-';
+        const bTargetQty = item.gramasi ?? item.qty;
+        const bUnit = safeText(item.satuan || item.webUom || item.unit, '-');
+        const isQtySame = item.isQtySame;
+        const statusQtyLabel = isQtySame === true ? '✓ Qty Sesuai' : (isQtySame === false ? '⚠️ Qty Beda' : 'Sudah Ada');
+        const statusQtyStyle = isQtySame === true ? 'SuccessStatus' : (isQtySame === false ? 'WarningStatus' : 'NeutralStatus');
         const bReason = safeText(item.alasan, 'Sudah terdaftar sebelumnya di tabel web ESB');
 
         skippedRowsXml += `
@@ -390,7 +485,11 @@ export function exportReportToExcel(report) {
           <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
-          <Cell ss:StyleID="NeutralStatus"><Data ss:Type="String">Sudah Ada di Web</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bWebQty !== '-' && !isNaN(bWebQty) ? 'Number' : 'String'}">${escapeXml(String(bWebQty))}</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bTargetQty !== undefined && bTargetQty !== null && !isNaN(bTargetQty) ? 'Number' : 'String'}">${bTargetQty !== undefined && bTargetQty !== null ? escapeXml(String(bTargetQty)) : '-'}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="${statusQtyStyle}"><Data ss:Type="String">${escapeXml(statusQtyLabel)}</Data></Cell>
+          <Cell ss:StyleID="InfoStatus"><Data ss:Type="String">Sudah Ada di Web</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bReason)}</Data></Cell>
         </Row>`;
       });
@@ -555,17 +654,21 @@ export function exportReportToExcel(report) {
    <Column ss:Width="35"/>
    <Column ss:Width="65"/>
    <Column ss:Width="230"/>
-   <Column ss:Width="220"/>
-   <Column ss:Width="140"/>
-   <Column ss:Width="340"/>
+   <Column ss:Width="200"/>
+   <Column ss:Width="85"/>
+   <Column ss:Width="100"/>
+   <Column ss:Width="70"/>
+   <Column ss:Width="120"/>
+   <Column ss:Width="120"/>
+   <Column ss:Width="360"/>
 
    <Row ss:Height="24">
-    <Cell ss:MergeAcross="5" ss:StyleID="TitleStyle">
-     <Data ss:Type="String">DAFTAR BAHAN YANG DILEWATI (SUDAH ADA / DI-EXCLUDE)</Data>
+    <Cell ss:MergeAcross="9" ss:StyleID="TitleStyle">
+     <Data ss:Type="String">DAFTAR BAHAN YANG DILEWATI (SUDAH ADA / DI-EXCLUDE) &amp; RECHECK QTY</Data>
     </Cell>
    </Row>
    <Row ss:Height="18">
-    <Cell ss:MergeAcross="5" ss:StyleID="MetaStyle">
+    <Cell ss:MergeAcross="9" ss:StyleID="MetaStyle">
      <Data ss:Type="String">Total Bahan Dilewati: ${skippedCounter} item</Data>
     </Cell>
    </Row>
@@ -576,13 +679,17 @@ export function exportReportToExcel(report) {
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">No Menu</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Nama Menu</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Nama Bahan</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Qty di ESB</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Target Qty JSON</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Satuan</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Hasil Recheck Qty</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Kategori</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Keterangan / Alasan</Data></Cell>
    </Row>
 
    ${skippedRowsXml || `
    <Row ss:Height="20">
-    <Cell ss:MergeAcross="5" ss:StyleID="CellCenter"><Data ss:Type="String">Tidak ada bahan yang dilewati atau di-exclude.</Data></Cell>
+    <Cell ss:MergeAcross="9" ss:StyleID="CellCenter"><Data ss:Type="String">Tidak ada bahan yang dilewati atau di-exclude.</Data></Cell>
    </Row>
    `}
   </Table>
@@ -618,8 +725,7 @@ export function exportHistoryToExcel(historyList) {
   let skippedCounter = 0;
 
   historyList.forEach((item, idx) => {
-    const isSuccess = item.status === 'Success' || item.status === 'Partial Success';
-    const statusStyle = isSuccess ? 'SuccessStatus' : 'FailedStatus';
+    const statusStyle = resolveStatusStyle(item.status);
     const executedAt = item.executed_at ? new Date(item.executed_at).toLocaleString('id-ID') : '-';
     const menuNo = item.menu_no ? `#${item.menu_no}` : '';
     const menuName = safeText(item.menu_name, 'Tanpa Nama');
@@ -640,8 +746,23 @@ export function exportHistoryToExcel(historyList) {
       return qty !== undefined && qty !== null ? `${name} (${qty} ${unit})`.trim() : name;
     });
 
+    const updatedList = (details.updatedIngredients || []).map((b) => {
+      const name = safeText(b.bahan || b.item, 'Bahan');
+      return `${name} (${b.oldQty ?? '-'} -> ${b.newQty} ${safeText(b.satuan, '')})`.trim();
+    });
+
     const excludedList = allExcluded.map((b) => safeText(b.bahan || b.item, 'Bahan'));
-    const skippedList = alreadyOnWeb.map((b) => safeText(b.bahan || b.item, 'Bahan'));
+    const skippedList = alreadyOnWeb.map((b) => {
+      const name = safeText(b.bahan || b.item, 'Bahan');
+      if (b.webQty !== undefined && b.webQty !== null) {
+        if (b.isQtySame) {
+          return `${name} (Qty Sesuai: ${b.webQty} ${safeText(b.webUom || b.satuan, '')})`.trim();
+        } else {
+          return `${name} (⚠️ Qty Beda: ESB ${b.webQty} != JSON ${b.gramasi ?? b.qty} ${safeText(b.satuan, '')})`.trim();
+        }
+      }
+      return name;
+    });
     const failedList = (details.failedIngredients || []).map((b) => {
       const name = safeText(b.bahan || b.item, 'Bahan');
       const err = safeText(b.error || b.alasan, 'Gagal diproses');
@@ -649,9 +770,13 @@ export function exportHistoryToExcel(historyList) {
     });
 
     const addedListStr = addedList.length > 0 ? addedList.join(', ') : '-';
+    const updatedListStr = updatedList.length > 0 ? updatedList.join(', ') : '-';
     const excludedListStr = excludedList.length > 0 ? excludedList.join(', ') : '-';
     const skippedListStr = skippedList.length > 0 ? skippedList.join(', ') : '-';
     const failedListStr = failedList.length > 0 ? failedList.join('; ') : '-';
+
+    const extraWebList = (details.extraWebItems || []).map((e) => `${safeText(e.bahan, 'Item')} (${e.qty ?? '-'} ${safeText(e.satuan, '')})`.trim());
+    const duplicateWebList = (details.duplicateWebItems || []).map((d) => `${safeText(d.bahan, 'Item')} (${d.count}x)`);
 
     const fullKeterangan = buildFullKeterangan({
       menuNo,
@@ -659,9 +784,12 @@ export function exportHistoryToExcel(historyList) {
       status: item.status,
       totalIngredients: item.total_ingredients,
       addedList,
+      updatedList,
       skippedList,
       excludedList,
       failedList,
+      extraWebList,
+      duplicateWebList,
     });
 
     // Baris Sheet 1: Ringkasan Riwayat
@@ -684,7 +812,29 @@ export function exportHistoryToExcel(historyList) {
       <Cell ss:StyleID="CellStyleWrap"><Data ss:Type="String">${escapeXml(fullKeterangan)}</Data></Cell>
     </Row>`;
 
-    // Baris Sheet 2: Bahan yang Berhasil Ditambahkan
+    // Baris Sheet 2: Bahan yang Berhasil Ditambahkan & Diperbarui
+    if (details.updatedIngredients && details.updatedIngredients.length > 0) {
+      details.updatedIngredients.forEach((itemIng) => {
+        addedCounter++;
+        const bName = safeText(itemIng.bahan || itemIng.item, '-');
+        const bQty = Number(itemIng.newQty) || 0;
+        const bUnit = safeText(itemIng.satuan, '-');
+        const oldQ = itemIng.oldQty ?? '-';
+
+        addedRowsXml += `
+        <Row ss:Height="18">
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="Number">${addedCounter}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(executedAt)}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
+          <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
+          <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="Number">${bQty}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="InfoStatus"><Data ss:Type="String">✏️ Qty Diperbarui</Data></Cell>
+        </Row>`;
+      });
+    }
+
     if (details.addedIngredients && details.addedIngredients.length > 0) {
       details.addedIngredients.forEach((itemIng) => {
         addedCounter++;
@@ -735,6 +885,8 @@ export function exportHistoryToExcel(historyList) {
       allExcluded.forEach((itemIng) => {
         skippedCounter++;
         const bName = safeText(itemIng.bahan || itemIng.item, '-');
+        const bTargetQty = itemIng.gramasi ?? itemIng.qty;
+        const bUnit = safeText(itemIng.satuan || itemIng.unit, '-');
         const bReason = safeText(itemIng.alasan, 'Dilewati karena aturan Exclude');
 
         skippedRowsXml += `
@@ -744,6 +896,10 @@ export function exportHistoryToExcel(historyList) {
           <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">-</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bTargetQty !== undefined && bTargetQty !== null && !isNaN(bTargetQty) ? 'Number' : 'String'}">${bTargetQty !== undefined && bTargetQty !== null ? escapeXml(String(bTargetQty)) : '-'}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="WarningStatus"><Data ss:Type="String">🛡️ Excluded</Data></Cell>
           <Cell ss:StyleID="WarningStatus"><Data ss:Type="String">🛡️ Excluded</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bReason)}</Data></Cell>
         </Row>`;
@@ -754,6 +910,12 @@ export function exportHistoryToExcel(historyList) {
       alreadyOnWeb.forEach((itemIng) => {
         skippedCounter++;
         const bName = safeText(itemIng.bahan || itemIng.item, '-');
+        const bWebQty = itemIng.webQty !== undefined && itemIng.webQty !== null ? itemIng.webQty : '-';
+        const bTargetQty = itemIng.gramasi ?? itemIng.qty;
+        const bUnit = safeText(itemIng.satuan || itemIng.webUom || itemIng.unit, '-');
+        const isQtySame = itemIng.isQtySame;
+        const statusQtyLabel = isQtySame === true ? '✓ Qty Sesuai' : (isQtySame === false ? '⚠️ Qty Beda' : 'Sudah Ada');
+        const statusQtyStyle = isQtySame === true ? 'SuccessStatus' : (isQtySame === false ? 'WarningStatus' : 'NeutralStatus');
         const bReason = safeText(itemIng.alasan, 'Sudah terdaftar di tabel web ESB');
 
         skippedRowsXml += `
@@ -763,7 +925,11 @@ export function exportHistoryToExcel(historyList) {
           <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(menuNo || '-')}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(menuName)}</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bName)}</Data></Cell>
-          <Cell ss:StyleID="NeutralStatus"><Data ss:Type="String">Sudah Ada di Web</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bWebQty !== '-' && !isNaN(bWebQty) ? 'Number' : 'String'}">${escapeXml(String(bWebQty))}</Data></Cell>
+          <Cell ss:StyleID="CellNumber"><Data ss:Type="${bTargetQty !== undefined && bTargetQty !== null && !isNaN(bTargetQty) ? 'Number' : 'String'}">${bTargetQty !== undefined && bTargetQty !== null ? escapeXml(String(bTargetQty)) : '-'}</Data></Cell>
+          <Cell ss:StyleID="CellCenter"><Data ss:Type="String">${escapeXml(bUnit)}</Data></Cell>
+          <Cell ss:StyleID="${statusQtyStyle}"><Data ss:Type="String">${escapeXml(statusQtyLabel)}</Data></Cell>
+          <Cell ss:StyleID="InfoStatus"><Data ss:Type="String">Sudah Ada di Web</Data></Cell>
           <Cell ss:StyleID="CellStyle"><Data ss:Type="String">${escapeXml(bReason)}</Data></Cell>
         </Row>`;
       });
@@ -921,17 +1087,21 @@ export function exportHistoryToExcel(historyList) {
    <Column ss:Width="130"/>
    <Column ss:Width="65"/>
    <Column ss:Width="230"/>
-   <Column ss:Width="220"/>
-   <Column ss:Width="140"/>
-   <Column ss:Width="340"/>
+   <Column ss:Width="200"/>
+   <Column ss:Width="85"/>
+   <Column ss:Width="100"/>
+   <Column ss:Width="70"/>
+   <Column ss:Width="120"/>
+   <Column ss:Width="120"/>
+   <Column ss:Width="360"/>
 
    <Row ss:Height="24">
-    <Cell ss:MergeAcross="6" ss:StyleID="TitleStyle">
-     <Data ss:Type="String">RIWAYAT BAHAN YANG DILEWATI (SUDAH ADA / DI-EXCLUDE)</Data>
+    <Cell ss:MergeAcross="10" ss:StyleID="TitleStyle">
+     <Data ss:Type="String">RIWAYAT BAHAN YANG DILEWATI (SUDAH ADA / DI-EXCLUDE) &amp; RECHECK QTY</Data>
     </Cell>
    </Row>
    <Row ss:Height="18">
-    <Cell ss:MergeAcross="6" ss:StyleID="MetaStyle">
+    <Cell ss:MergeAcross="10" ss:StyleID="MetaStyle">
      <Data ss:Type="String">Total Bahan Dilewati: ${skippedCounter} item</Data>
     </Cell>
    </Row>
@@ -943,13 +1113,17 @@ export function exportHistoryToExcel(historyList) {
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">No Menu</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Nama Menu</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Nama Bahan</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Qty di ESB</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Target Qty JSON</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Satuan</Data></Cell>
+    <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Hasil Recheck Qty</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Kategori</Data></Cell>
     <Cell ss:StyleID="HeaderStyle"><Data ss:Type="String">Keterangan / Alasan</Data></Cell>
    </Row>
 
    ${skippedRowsXml || `
    <Row ss:Height="20">
-    <Cell ss:MergeAcross="6" ss:StyleID="CellCenter"><Data ss:Type="String">Tidak ada bahan yang dilewati atau di-exclude.</Data></Cell>
+    <Cell ss:MergeAcross="10" ss:StyleID="CellCenter"><Data ss:Type="String">Tidak ada bahan yang dilewati atau di-exclude.</Data></Cell>
    </Row>
    `}
   </Table>
@@ -1002,7 +1176,17 @@ export function exportReportToCsv(report) {
     });
 
     const excludedList = (res.excludedIngredients || []).map((b) => safeText(b.bahan || b.item, 'Bahan'));
-    const skippedList = (res.skippedIngredients || []).map((b) => safeText(b.bahan || b.item, 'Bahan'));
+    const skippedList = (res.skippedIngredients || []).map((b) => {
+      const name = safeText(b.bahan || b.item, 'Bahan');
+      if (b.webQty !== undefined && b.webQty !== null) {
+        if (b.isQtySame) {
+          return `${name} (Qty Sesuai: ${b.webQty} ${safeText(b.webUom || b.satuan, '')})`.trim();
+        } else {
+          return `${name} (⚠️ Qty Beda: ESB ${b.webQty} != JSON ${b.gramasi ?? b.qty} ${safeText(b.satuan, '')})`.trim();
+        }
+      }
+      return name;
+    });
     const failedList = (res.failedIngredients || []).map((b) => {
       const name = safeText(b.bahan || b.item, 'Bahan');
       const err = safeText(b.error || b.alasan, 'Gagal diproses');

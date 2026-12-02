@@ -1,7 +1,7 @@
 import { config } from '../config.js';
 import { closeSession, createSession, recordInjectionHistory, toggleTargetMenuStatus } from '../database/db.js';
-import { broadcastStatus, log } from '../events/eventBus.js';
-import { injectBomMenu } from './bomInjector.js';
+import { broadcast, broadcastStatus, log } from '../events/eventBus.js';
+import { closeModalCleanly, injectBomMenu } from './bomInjector.js';
 import {
   connectToChrome,
   detectLoginStatus,
@@ -38,6 +38,7 @@ const state = {
   pageTitle: null,
   lastActivityAt: null,
   taskStatus: 'Idle', // Idle | Running | Stopped | Completed | Error
+  batchProgress: null, // Progres detail injeksi data { currentIndex, total, currentMenuName, currentMenuNo, percent, completedCount, successCount, failedCount }
   currentExecutionReport: null, // Laporan printout hasil eksekusi terakhir
 };
 
@@ -215,14 +216,24 @@ function attachEsbPage(page) {
     emitStatus();
   };
 
+  // Auto-handle native JS alert / confirm / beforeunload saat otomasi berjalan agar tidak pernah stuck menunggu klik manual
+  const onDialog = async (dialog) => {
+    if (state.taskStatus === 'Running') {
+      log('WARNING', 'auto_dialog_dismiss', `[ANTI-STUCK DIALOG] Menutup otomatis popup browser (${dialog.type()}): "${dialog.message()}"`);
+      await dialog.accept().catch(() => dialog.dismiss().catch(() => null));
+    }
+  };
+
   page.on('framenavigated', onFrameNavigated);
   page.on('load', onLoad);
   page.on('close', onClose);
+  page.on('dialog', onDialog);
 
   pageCleanupFns.push(
     () => page.off('framenavigated', onFrameNavigated),
     () => page.off('load', onLoad),
-    () => page.off('close', onClose)
+    () => page.off('close', onClose),
+    () => page.off('dialog', onDialog)
   );
 
   void updateFromPage('page_init', false);
@@ -532,6 +543,16 @@ export async function startBomInjection(inputData) {
   activeAbortController = controller;
   state.taskStatus = 'Running';
   state.currentExecutionReport = null;
+  state.batchProgress = {
+    currentIndex: 0,
+    total: menuList.length,
+    currentMenuName: '',
+    currentMenuNo: '',
+    percent: 0,
+    completedCount: 0,
+    successCount: 0,
+    failedCount: 0,
+  };
   state.lastActivityAt = new Date().toISOString();
   emitStatus();
 
@@ -548,6 +569,22 @@ export async function startBomInjection(inputData) {
         const menu = menuList[i];
         const sourceCol = menu.namaSystem ? 'namaSystem' : menu.systemName ? 'systemName' : 'menuName';
         const menuTitle = (menu.namaSystem || menu.systemName || menu.menuName || 'Tanpa Nama').trim();
+        const menuNoStr = menu.menuNo ? String(menu.menuNo) : '';
+
+        // Update progres aktif sebelum injeksi menu
+        state.batchProgress = {
+          currentIndex: i + 1,
+          total: menuList.length,
+          currentMenuName: menuTitle,
+          currentMenuNo: menuNoStr,
+          percent: Math.round(((i + 1) / menuList.length) * 100),
+          completedCount: executionResults.length,
+          successCount: executionResults.filter((r) => r.status === 'Success' || r.status.includes('Exist') || r.status.includes('Completed')).length,
+          failedCount: executionResults.filter((r) => r.status === 'Failed').length,
+        };
+        state.lastActivityAt = new Date().toISOString();
+        emitStatus();
+
         log('INFO', 'inject_menu_step', `[${i + 1}/${menuList.length}] Memproses menu: "${menuTitle}" (dibaca dari kolom: ${sourceCol})`);
 
         try {
@@ -560,21 +597,37 @@ export async function startBomInjection(inputData) {
             menuNo: report.menuNo,
             status: report.status,
             totalIngredients: report.totalIngredients,
-            addedCount: report.addedIngredients.length,
+            addedCount: report.addedIngredients.length + (report.updatedIngredients?.length || 0),
             skippedCount: report.skippedIngredients.length,
             excludedCount: report.excludedIngredients?.length || 0,
             failedCount: report.failedIngredients.length,
             details: report,
           });
 
-          // Otomatis tandai menu ini SELESAI di uploaded_target_menus DB jika sukses!
-          if (report.status === 'Success' || report.status === 'Partial Success') {
-            const menuKey = String(
-              menu.menuKey ||
-              (menu.menuNo ? `no_${menu.menuNo}` : (menu.namaSystem || menu.systemName || menu.menuName).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase())
-            );
+          // Otomatis tandai menu ini "Sudah Selesai Di-inject" langsung di data DB begitu selesai di-inject!
+          const menuKey = String(
+            menu.menuKey ||
+            (menu.menuNo ? `no_${menu.menuNo}` : (menu.namaSystem || menu.systemName || menu.menuName).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase())
+          );
+
+          if (
+            !report.dryRun &&
+            (report.status === 'Success' ||
+              report.status === 'Partial Success' ||
+              report.status.includes('Completed') ||
+              report.status.includes('Exist'))
+          ) {
             try {
-              toggleTargetMenuStatus(menuKey, true);
+              toggleTargetMenuStatus(menuKey, true, menuTitle, menuNoStr, report.status);
+              broadcast('menu_completed', {
+                menuKey,
+                menuNo: menuNoStr,
+                menuName: menuTitle,
+                isCompleted: true,
+                status: 'Sudah Selesai Di-inject',
+                lastInjectStatus: report.status,
+                injectedAt: new Date().toISOString(),
+              });
             } catch {
               // Ignore
             }
@@ -584,6 +637,25 @@ export async function startBomInjection(inputData) {
             throw itemErr;
           }
           log('ERROR', 'inject_menu_failed', `Gagal memproses menu "${menuTitle}": ${itemErr.message}`);
+          // Bersihkan segala popup/modal yang mungkin nyangkut agar menu berikutnya tetap jalan lancar tanpa intervensi manual
+          await closeModalCleanly(targetPage).catch(() => null);
+          const failKey = String(
+            menu.menuKey ||
+            (menu.menuNo ? `no_${menu.menuNo}` : (menu.namaSystem || menu.systemName || menu.menuName).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase())
+          );
+          try {
+            toggleTargetMenuStatus(failKey, false, menuTitle, menuNoStr, 'Failed');
+            broadcast('menu_completed', {
+              menuKey: failKey,
+              menuNo: menuNoStr,
+              menuName: menuTitle,
+              isCompleted: false,
+              status: 'Belum Di-inject',
+              lastInjectStatus: 'Failed',
+            });
+          } catch {
+            // Ignore
+          }
           const failReport = {
             menuName: menuTitle,
             menuNo: menu.menuNo,
@@ -608,14 +680,38 @@ export async function startBomInjection(inputData) {
           });
         }
 
+        // Update progres setelah menu selesai diproses
+        state.batchProgress = {
+          currentIndex: i + 1,
+          total: menuList.length,
+          currentMenuName: menuTitle,
+          currentMenuNo: menuNoStr,
+          percent: Math.round(((i + 1) / menuList.length) * 100),
+          completedCount: executionResults.length,
+          successCount: executionResults.filter((r) => r.status === 'Success' || r.status.includes('Exist') || r.status.includes('Completed')).length,
+          failedCount: executionResults.filter((r) => r.status === 'Failed').length,
+        };
+        state.lastActivityAt = new Date().toISOString();
+        emitStatus();
+
         // Jika masih ada menu berikutnya dalam antrean batch, beri jeda sebelum lanjut
         if (i < menuList.length - 1 && !controller.signal.aborted) {
-          log('INFO', 'inject_next_pause', `Menu "${menu.menuName}" selesai. Jeda 2.5 detik sebelum memproses menu berikutnya (${i + 2}/${menuList.length})...`);
+          log('INFO', 'inject_next_pause', `Menu "${menuTitle}" selesai. Jeda 2.5 detik sebelum memproses menu berikutnya (${i + 2}/${menuList.length})...`);
           await new Promise((r) => setTimeout(r, 2500));
         }
       }
 
       state.taskStatus = 'Completed';
+      state.batchProgress = {
+        currentIndex: menuList.length,
+        total: menuList.length,
+        currentMenuName: 'Semua Menu Selesai',
+        currentMenuNo: '',
+        percent: 100,
+        completedCount: executionResults.length,
+        successCount: executionResults.filter((r) => r.status === 'Success' || r.status.includes('Exist') || r.status.includes('Completed')).length,
+        failedCount: executionResults.filter((r) => r.status === 'Failed').length,
+      };
       state.currentExecutionReport = {
         executedAt: new Date().toISOString(),
         totalMenus: menuList.length,
@@ -628,6 +724,10 @@ export async function startBomInjection(inputData) {
     } catch (err) {
       if (err.name === 'AbortError' || controller.signal.aborted) {
         state.taskStatus = 'Stopped';
+        state.batchProgress = {
+          ...state.batchProgress,
+          currentMenuName: 'Dihentikan oleh Pengguna',
+        };
         state.currentExecutionReport = {
           executedAt: new Date().toISOString(),
           totalMenus: menuList.length,
@@ -680,6 +780,7 @@ export async function resetSessionAndBrowser() {
     activeAbortController = null;
   }
   state.taskStatus = 'Idle';
+  state.batchProgress = null;
   state.currentExecutionReport = null;
   state.lastActivityAt = new Date().toISOString();
   emitStatus();

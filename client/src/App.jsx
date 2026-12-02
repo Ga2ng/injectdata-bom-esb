@@ -37,6 +37,7 @@ const INITIAL_STATUS = {
   pageTitle: null,
   lastActivityAt: null,
   taskStatus: 'Idle',
+  batchProgress: null,
   currentExecutionReport: null,
 };
 
@@ -49,6 +50,7 @@ export default function App() {
   const [busyAction, setBusyAction] = useState(null);
   const [actionError, setActionError] = useState(null);
   const [executionReport, setExecutionReport] = useState(null);
+  const [lastMenuUpdate, setLastMenuUpdate] = useState(null);
 
   const fetchHistory = async () => {
     try {
@@ -130,6 +132,11 @@ export default function App() {
           }
           return [...prev.slice(-149), entry];
         });
+      },
+      onMenuCompleted: (menuUpdate) => {
+        if (active && menuUpdate) {
+          setLastMenuUpdate({ ...menuUpdate, _ts: Date.now() });
+        }
       },
       onError: () => {
         getHealth()
@@ -269,6 +276,8 @@ export default function App() {
         busyAction={busyAction}
         onStartInjection={handleStartInjection}
         onStopInjection={handleStopInjection}
+        historyList={historyList}
+        lastMenuUpdate={lastMenuUpdate}
       />
 
       {/* PRINTOUT HASIL EKSEKUSI TERAKHIR */}

@@ -104,6 +104,7 @@ export function initDatabase() {
       ON CONFLICT(menu_key) DO UPDATE SET
         menu_no = excluded.menu_no,
         menu_name = excluded.menu_name,
+        is_completed = excluded.is_completed,
         total_ingredients = excluded.total_ingredients,
         menu_json = excluded.menu_json,
         updated_at = excluded.updated_at
@@ -113,10 +114,15 @@ export function initDatabase() {
       FROM uploaded_target_menus
       ORDER BY id ASC
     `),
-    setTargetMenuCompleted: dbInstance.prepare(`
+    findMatchingTargetMenus: dbInstance.prepare(`
+      SELECT id, menu_key, menu_json
+      FROM uploaded_target_menus
+      WHERE menu_key = @menuKey OR (menu_name != '' AND menu_name = @menuName) OR (menu_no != '' AND menu_no = @menuNo)
+    `),
+    updateTargetMenuRowCompletion: dbInstance.prepare(`
       UPDATE uploaded_target_menus
-      SET is_completed = @isCompleted, updated_at = @updatedAt
-      WHERE menu_key = @menuKey
+      SET is_completed = @isCompleted, menu_json = @menuJson, updated_at = @updatedAt
+      WHERE id = @id
     `),
     deleteTargetMenuByKey: dbInstance.prepare(`
       DELETE FROM uploaded_target_menus WHERE menu_key = ?
@@ -316,13 +322,19 @@ export function bulkSaveTargetMenus(menuList, replace = false) {
         m.menuKey ||
         (m.menuNo ? `no_${m.menuNo}` : (m.namaSystem || m.systemName || m.menuName) ? (m.namaSystem || m.systemName || m.menuName).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() : Math.random().toString(36).slice(2, 9))
       );
+      const isComp = Boolean(m.isCompleted || m.status === 'Sudah Selesai Di-inject');
+      const enrichedMenu = {
+        ...m,
+        status: isComp ? 'Sudah Selesai Di-inject' : 'Belum Di-inject',
+        isCompleted: isComp,
+      };
       stmts.upsertTargetMenu.run({
         menuKey,
         menuNo: m.menuNo ? String(m.menuNo) : '',
         menuName: title,
-        isCompleted: 0,
+        isCompleted: isComp ? 1 : 0,
         totalIngredients: Array.isArray(m.ingredients) ? m.ingredients.length : 0,
-        menuJson: JSON.stringify(m),
+        menuJson: JSON.stringify(enrichedMenu),
         updatedAt: new Date().toISOString(),
       });
     }
@@ -340,13 +352,19 @@ export function saveOneTargetMenu(menu) {
     menu.menuKey ||
     (menu.menuNo ? `no_${menu.menuNo}` : (menu.namaSystem || menu.systemName || menu.menuName) ? (menu.namaSystem || menu.systemName || menu.menuName).replace(/[^a-zA-Z0-9]/g, '_').toLowerCase() : Date.now())
   );
+  const isComp = Boolean(menu.isCompleted || menu.status === 'Sudah Selesai Di-inject');
+  const enrichedMenu = {
+    ...menu,
+    status: isComp ? 'Sudah Selesai Di-inject' : (menu.status || 'Belum Di-inject'),
+    isCompleted: isComp,
+  };
   ensureStatements().upsertTargetMenu.run({
     menuKey,
     menuNo: menu.menuNo ? String(menu.menuNo) : '',
     menuName: title,
-    isCompleted: menu.isCompleted ? 1 : 0,
+    isCompleted: isComp ? 1 : 0,
     totalIngredients: Array.isArray(menu.ingredients) ? menu.ingredients.length : 0,
-    menuJson: JSON.stringify(menu),
+    menuJson: JSON.stringify(enrichedMenu),
     updatedAt: new Date().toISOString(),
   });
   return getAllTargetMenus();
@@ -354,19 +372,93 @@ export function saveOneTargetMenu(menu) {
 
 export function getAllTargetMenus() {
   const rows = ensureStatements().getTargetMenus.all();
-  return rows.map((r) => ({
-    ...r,
-    isCompleted: Boolean(r.is_completed),
-    menuData: JSON.parse(r.menu_json || '{}'),
-  }));
+  return rows.map((r) => {
+    const parsed = JSON.parse(r.menu_json || '{}');
+    const isComp = Boolean(r.is_completed);
+    return {
+      ...r,
+      isCompleted: isComp,
+      menuData: {
+        ...parsed,
+        status: isComp ? 'Sudah Selesai Di-inject' : (parsed.status && parsed.status !== 'Sudah Selesai Di-inject' ? parsed.status : 'Belum Di-inject'),
+        isCompleted: isComp,
+      },
+    };
+  });
 }
 
-export function toggleTargetMenuStatus(menuKey, isCompleted) {
-  ensureStatements().setTargetMenuCompleted.run({
-    menuKey,
-    isCompleted: isCompleted ? 1 : 0,
-    updatedAt: new Date().toISOString(),
+export function toggleTargetMenuStatus(menuKey, isCompleted, menuName = '', menuNo = '', lastInjectStatus = '') {
+  const db = initDatabase();
+  const stmts = ensureStatements();
+  const updatedAt = new Date().toISOString();
+  const rows = stmts.findMatchingTargetMenus.all({
+    menuKey: String(menuKey || ''),
+    menuName: String(menuName || ''),
+    menuNo: String(menuNo || ''),
   });
+
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(row.menu_json || '{}');
+      } catch {
+        parsed = {};
+      }
+      parsed.isCompleted = Boolean(isCompleted);
+      parsed.status = isCompleted ? 'Sudah Selesai Di-inject' : 'Belum Di-inject';
+      if (isCompleted) {
+        parsed.injectedAt = updatedAt;
+        if (lastInjectStatus) parsed.lastInjectStatus = lastInjectStatus;
+      } else {
+        delete parsed.injectedAt;
+        if (lastInjectStatus) {
+          parsed.lastInjectStatus = lastInjectStatus;
+        } else {
+          delete parsed.lastInjectStatus;
+        }
+      }
+      stmts.updateTargetMenuRowCompletion.run({
+        id: row.id,
+        isCompleted: isCompleted ? 1 : 0,
+        menuJson: JSON.stringify(parsed),
+        updatedAt,
+      });
+    }
+  });
+  tx();
+
+  return getAllTargetMenus();
+}
+
+export function resetAllTargetMenusStatus() {
+  const db = initDatabase();
+  const stmts = ensureStatements();
+  const updatedAt = new Date().toISOString();
+  const rows = stmts.getTargetMenus.all();
+
+  const tx = db.transaction(() => {
+    for (const row of rows) {
+      let parsed = {};
+      try {
+        parsed = JSON.parse(row.menu_json || '{}');
+      } catch {
+        parsed = {};
+      }
+      parsed.isCompleted = false;
+      parsed.status = 'Belum Di-inject';
+      delete parsed.injectedAt;
+      delete parsed.lastInjectStatus;
+      stmts.updateTargetMenuRowCompletion.run({
+        id: row.id,
+        isCompleted: 0,
+        menuJson: JSON.stringify(parsed),
+        updatedAt,
+      });
+    }
+  });
+  tx();
+
   return getAllTargetMenus();
 }
 

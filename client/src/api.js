@@ -108,6 +108,12 @@ export function toggleTargetMenuCompleted(menuKey, isCompleted) {
   });
 }
 
+export function resetAllTargetMenusCompleted() {
+  return request('/api/target-menus/reset-status', {
+    method: 'POST',
+  });
+}
+
 export function deleteTargetMenuItem(menuKey) {
   return request(`/api/target-menus/item/${menuKey}`, {
     method: 'DELETE',
@@ -151,7 +157,7 @@ export function clearBomMenus() {
   });
 }
 
-export function subscribeEvents({ onInit, onStatus, onLog, onOpen, onError }) {
+export function subscribeEvents({ onInit, onStatus, onLog, onMenuCompleted, onOpen, onError }) {
   const eventSource = new EventSource('/api/events');
 
   eventSource.onopen = () => {
@@ -167,6 +173,8 @@ export function subscribeEvents({ onInit, onStatus, onLog, onOpen, onError }) {
         onStatus?.(parsed.payload);
       } else if (parsed.type === 'log') {
         onLog?.(parsed.payload);
+      } else if (parsed.type === 'menu_completed') {
+        onMenuCompleted?.(parsed.payload);
       }
     } catch {
       // Ignore

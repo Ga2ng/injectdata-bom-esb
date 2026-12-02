@@ -11,6 +11,7 @@ import {
   bulkSaveTargetMenus,
   saveOneTargetMenu,
   toggleTargetMenuStatus,
+  resetAllTargetMenusStatus,
   deleteTargetMenu,
   clearTargetMenus,
   getExcludedMaterialsList,
@@ -74,24 +75,11 @@ browserRouter.post('/browser/disconnect', async (req, res) => {
 });
 
 // START INJECTION DENGAN INPUT JSON MENU
+// Status selesai tiap menu langsung di-update real-time per menu di sessionManager begitu menu selesai di-inject
 browserRouter.post('/browser/start', async (req, res) => {
   try {
     const inputData = req.body;
     const report = await sessionManager.startBomInjection(inputData);
-
-    // Jika eksekusi selesai, tandai menu sebagai selesai di DB target
-    if (inputData && inputData.menuName) {
-      const menuKey = String(inputData.menuNo ? `no_${inputData.menuNo}` : inputData.menuName.replace(/\s+/g, '_').toLowerCase());
-      toggleTargetMenuStatus(menuKey, true);
-    } else if (Array.isArray(inputData)) {
-      for (const m of inputData) {
-        if (m && m.menuName) {
-          const menuKey = String(m.menuKey || (m.menuNo ? `no_${m.menuNo}` : m.menuName.replace(/\s+/g, '_').toLowerCase()));
-          toggleTargetMenuStatus(menuKey, true);
-        }
-      }
-    }
-
     res.json({ ok: true, status: sessionManager.getStatus(), report });
   } catch (err) {
     const statusCode = err.statusCode || 500;
@@ -221,6 +209,17 @@ browserRouter.post('/target-menus/toggle-complete/:menuKey', (req, res) => {
     const { menuKey } = req.params;
     const { isCompleted } = req.body;
     const updated = toggleTargetMenuStatus(menuKey, isCompleted);
+    res.json({ ok: true, menus: updated });
+  } catch (err) {
+    res.status(500).json({ ok: false, message: err.message });
+  }
+});
+
+// Reset status semua menu kembali ke Belum Di-inject (tanpa menghapus data JSON)
+browserRouter.post('/target-menus/reset-status', (req, res) => {
+  try {
+    const updated = resetAllTargetMenusStatus();
+    log('INFO', 'target_menus_status_reset', 'Status seluruh menu di database di-reset ke Belum Di-inject.');
     res.json({ ok: true, menus: updated });
   } catch (err) {
     res.status(500).json({ ok: false, message: err.message });

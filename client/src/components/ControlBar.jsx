@@ -5,6 +5,7 @@ import {
   deleteTargetMenuItem,
   getExcludedMaterials,
   getTargetMenus,
+  resetAllTargetMenusCompleted,
   saveTargetMenuItem,
   toggleExcludedMaterial,
   toggleTargetMenuCompleted,
@@ -32,12 +33,14 @@ export function ControlBar({
   busyAction,
   onStartInjection,
   onStopInjection,
+  lastMenuUpdate = null,
 }) {
   const [targetMenus, setTargetMenus] = useState([]);
   const [selectedKey, setSelectedKey] = useState(null);
   const [selectedBatchKeys, setSelectedBatchKeys] = useState(new Set());
   const [menuSearchTerm, setMenuSearchTerm] = useState('');
   const [hideCompleted, setHideCompleted] = useState(false);
+  const [startFromMenuNo, setStartFromMenuNo] = useState('');
   const [jsonInput, setJsonInput] = useState('');
   const [isDryRun, setIsDryRun] = useState(false);
   const [parseError, setParseError] = useState(null);
@@ -51,33 +54,135 @@ export function ControlBar({
   const [customMatInput, setCustomMatInput] = useState('');
   const [showExcludedModal, setShowExcludedModal] = useState(false);
 
+  // Helper pilih menu mulai dari nomor tertentu ke bawah (opsional jika user ingin loncat manual)
+  const handleSelectFromNumber = (fromNo, menuList = targetMenus) => {
+    const num = parseInt(fromNo, 10);
+    if (isNaN(num)) return;
+    const matchingKeys = new Set();
+    let firstMatch = null;
+    menuList.forEach((m, idx) => {
+      const mNo = parseInt(m.menu_no, 10);
+      const isMatch = !isNaN(mNo) ? mNo >= num : (idx + 1) >= num;
+      if (isMatch) {
+        matchingKeys.add(m.menu_key);
+        if (!firstMatch) firstMatch = m;
+      }
+    });
+    setSelectedBatchKeys(matchingKeys);
+    if (firstMatch) {
+      setSelectedKey(firstMatch.menu_key);
+      setJsonInput(JSON.stringify(firstMatch.menuData, null, 2));
+    }
+  };
+
+  // Set nomor awal dari baris menu tertentu ke bawah (hanya yang belum selesai atau semua dari titik tersebut)
+  const handleSetStartHere = (e, m) => {
+    e.stopPropagation();
+    const no = m.menu_no || '';
+    setStartFromMenuNo(String(no));
+    handleSelectFromNumber(no);
+  };
+
   // Load target menus & excluded materials (pada mount awal & saat backend online)
   useEffect(() => {
-    loadSavedTargetMenus();
+    loadSavedTargetMenus(true);
     loadExcludedMaterials();
   }, []);
 
   useEffect(() => {
     if (backendOnline) {
-      loadSavedTargetMenus();
+      loadSavedTargetMenus(false);
       loadExcludedMaterials();
     }
   }, [backendOnline]);
 
-  const loadSavedTargetMenus = async () => {
+  // Saat eksekusi batch selesai atau dihentikan, sinkronkan ulang data & pilihan menu yang belum selesai dari DB
+  useEffect(() => {
+    if (status.taskStatus === 'Completed' || status.taskStatus === 'Stopped' || status.taskStatus === 'Error') {
+      loadSavedTargetMenus(true);
+    }
+  }, [status.taskStatus]);
+
+  // REAL-TIME UPDATE: Begitu 1 menu selesai di-inject di backend, langsung ubah status datanya jadi "Sudah Selesai Di-inject"!
+  useEffect(() => {
+    if (!lastMenuUpdate) return;
+
+    setTargetMenus((prevMenus) => {
+      let updatedActiveMenuData = null;
+      const nextMenus = prevMenus.map((m) => {
+        const isMatch =
+          m.menu_key === lastMenuUpdate.menuKey ||
+          (lastMenuUpdate.menuNo && String(m.menu_no) === String(lastMenuUpdate.menuNo)) ||
+          (lastMenuUpdate.menuName && m.menu_name === lastMenuUpdate.menuName);
+
+        if (!isMatch) return m;
+
+        const nextMenuData = {
+          ...m.menuData,
+          isCompleted: Boolean(lastMenuUpdate.isCompleted),
+          status: lastMenuUpdate.isCompleted ? 'Sudah Selesai Di-inject' : 'Belum Di-inject',
+          lastInjectStatus: lastMenuUpdate.lastInjectStatus || m.menuData?.lastInjectStatus,
+          ...(lastMenuUpdate.injectedAt ? { injectedAt: lastMenuUpdate.injectedAt } : {}),
+        };
+
+        if (m.menu_key === selectedKey) {
+          updatedActiveMenuData = nextMenuData;
+        }
+
+        return {
+          ...m,
+          isCompleted: Boolean(lastMenuUpdate.isCompleted),
+          menuData: nextMenuData,
+        };
+      });
+
+      if (updatedActiveMenuData) {
+        setJsonInput(JSON.stringify(updatedActiveMenuData, null, 2));
+      }
+
+      // Jika menu baru saja selesai di-inject, otomatis lepaskan centang dari antrean batch supaya tidak diulang dari awal
+      if (lastMenuUpdate.isCompleted) {
+        setSelectedBatchKeys((prevKeys) => {
+          const nextKeys = new Set(prevKeys);
+          nextMenus.forEach((m) => {
+            if (m.isCompleted) {
+              nextKeys.delete(m.menu_key);
+            }
+          });
+          return nextKeys;
+        });
+      }
+
+      return nextMenus;
+    });
+  }, [lastMenuUpdate]);
+
+  const loadSavedTargetMenus = async (syncPendingSelection = false) => {
     try {
       const res = await getTargetMenus();
       if (Array.isArray(res.menus)) {
         setTargetMenus(res.menus);
-        // Default: pilih semua menu yang belum selesai untuk batch inject
+
+        // Otomatis pilih hanya menu yang statusnya "Belum Di-inject" (!m.isCompleted) tanpa hardcode nomor
+        const pendingMenus = res.menus.filter((m) => !m.isCompleted);
+        const pendingKeys = new Set(pendingMenus.map((m) => m.menu_key));
+
         setSelectedBatchKeys((prev) => {
-          if (prev && prev.size > 0) return prev;
-          const pending = new Set(res.menus.filter((m) => !m.isCompleted).map((m) => m.menu_key));
-          return pending.size > 0 ? pending : new Set(res.menus.map((m) => m.menu_key));
+          if (syncPendingSelection || !prev || prev.size === 0) {
+            return pendingKeys;
+          }
+          // Buang menu yang sudah selesai dari seleksi sebelumnya
+          const cleaned = new Set();
+          res.menus.forEach((m) => {
+            if (prev.has(m.menu_key) && !m.isCompleted) {
+              cleaned.add(m.menu_key);
+            }
+          });
+          return cleaned.size > 0 ? cleaned : pendingKeys;
         });
 
-        if (res.menus.length > 0 && !selectedKey) {
-          const firstPending = res.menus.find((m) => !m.isCompleted) || res.menus[0];
+        const firstPending = pendingMenus[0] || res.menus[0];
+        if (firstPending && (!selectedKey || syncPendingSelection)) {
           setSelectedKey(firstPending.menu_key);
           setJsonInput(JSON.stringify(firstPending.menuData, null, 2));
         }
@@ -247,13 +352,46 @@ export function ControlBar({
 
   const handleToggleComplete = async (e, item) => {
     e.stopPropagation();
+    const nextCompleted = !item.isCompleted;
     try {
-      const res = await toggleTargetMenuCompleted(item.menu_key, !item.isCompleted);
+      const res = await toggleTargetMenuCompleted(item.menu_key, nextCompleted);
       if (Array.isArray(res.menus)) {
         setTargetMenus(res.menus);
+        setSelectedBatchKeys((prev) => {
+          const next = new Set(prev);
+          if (nextCompleted) {
+            next.delete(item.menu_key);
+          } else {
+            next.add(item.menu_key);
+          }
+          return next;
+        });
+        if (selectedKey === item.menu_key) {
+          const updatedItem = res.menus.find((m) => m.menu_key === item.menu_key);
+          if (updatedItem) {
+            setJsonInput(JSON.stringify(updatedItem.menuData, null, 2));
+          }
+        }
       }
     } catch (err) {
       alert(`Gagal ubah status: ${err.message}`);
+    }
+  };
+
+  const handleResetAllStatus = async () => {
+    if (!window.confirm('Reset status seluruh menu di database kembali menjadi "Belum Di-inject"? (Data JSON tidak terhapus)')) return;
+    try {
+      const res = await resetAllTargetMenusCompleted();
+      if (Array.isArray(res.menus)) {
+        setTargetMenus(res.menus);
+        setSelectedBatchKeys(new Set(res.menus.map((m) => m.menu_key)));
+        if (res.menus.length > 0) {
+          setSelectedKey(res.menus[0].menu_key);
+          setJsonInput(JSON.stringify(res.menus[0].menuData, null, 2));
+        }
+      }
+    } catch (err) {
+      alert(`Gagal me-reset status: ${err.message}`);
     }
   };
 
@@ -324,7 +462,7 @@ export function ControlBar({
     setSelectedBatchKeys(new Set(targetMenus.filter((m) => !m.isCompleted).map((m) => m.menu_key)));
   };
 
-  // 1-KLIK INJECT ALL: Eksekusi semua menu yang dipilih/tidak dikecualikan
+  // 1-KLIK INJECT ALL: Eksekusi menu yang dipilih
   const handleStartBatch = () => {
     setParseError(null);
     const chosenMenus = targetMenus.filter((m) => selectedBatchKeys.has(m.menu_key));
@@ -334,9 +472,16 @@ export function ControlBar({
       return;
     }
 
+    const firstMenu = chosenMenus[0];
+    const firstTitle = firstMenu.menu_name || firstMenu.menuData?.namaSystem || firstMenu.menuData?.systemName || 'Menu';
+    const firstNo = firstMenu.menu_no ? `#${firstMenu.menu_no} - ` : '';
+
     const confirmMsg = isDryRun
-      ? `Jalankan 1-KLIK DRY RUN untuk ${chosenMenus.length} menu terpilih?\n\n(Hanya membandingkan bahan tanpa mengubah data web)`
-      : `PERINGATAN: Akan melakukan 1-KLIK INJEKSI OTOMATIS ke ERP ESB untuk ${chosenMenus.length} menu terpilih secara berurutan.\n\nPastikan tab browser Chrome sudah login dan aktif di https://erp.esb.co.id/bom.\n\nLanjutkan?`;
+      ? `Jalankan 1-KLIK DRY RUN untuk ${chosenMenus.length} menu terpilih?\n\n👉 Dimulai dari: ${firstNo}${firstTitle}\n\n(Hanya membandingkan bahan tanpa mengubah data web)`
+      : `PERINGATAN: Akan melakukan 1-KLIK INJEKSI OTOMATIS ke ERP ESB untuk ${chosenMenus.length} menu terpilih secara berurutan.\n\n` +
+        `👉 Dimulai langsung dari menu: ${firstNo}${firstTitle}\n` +
+        `Total menu yang akan diproses: ${chosenMenus.length} menu.\n\n` +
+        `Pastikan tab browser Chrome sudah login dan aktif di https://erp.esb.co.id/bom.\n\nLanjutkan?`;
 
     if (!window.confirm(confirmMsg)) return;
 
@@ -382,6 +527,9 @@ export function ControlBar({
     status.isAtBomUrl &&
     !isRunning;
 
+  const completedCount = targetMenus.filter((m) => m.isCompleted).length;
+  const pendingCount = Math.max(0, targetMenus.length - completedCount);
+
   const filteredMenus = targetMenus.filter((m) => {
     if (hideCompleted && m.isCompleted) return false;
     const search = menuSearchTerm.toLowerCase();
@@ -392,8 +540,6 @@ export function ControlBar({
       String(m.menu_no || '').includes(search)
     );
   });
-
-  const completedCount = targetMenus.filter((m) => m.isCompleted).length;
 
   const filteredUniqueMaterials = allUniqueMaterials.filter((m) => {
     const matchesSearch = m.toLowerCase().includes(matSearchTerm.toLowerCase());
@@ -433,14 +579,78 @@ export function ControlBar({
         </ul>
       </div>
 
+      {/* PROGRES INJEKSI DATA LIVE */}
+      {(status.batchProgress || isRunning) && (
+        <div
+          style={{
+            background: status.taskStatus === 'Completed' ? '#f0fdf4' : '#eff6ff',
+            border: `1px solid ${status.taskStatus === 'Completed' ? '#86efac' : '#93c5fd'}`,
+            borderRadius: '6px',
+            padding: '12px 14px',
+            marginBottom: '14px',
+            boxShadow: '0 2px 4px rgba(0,0,0,0.04)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ fontSize: '16px' }}>{status.taskStatus === 'Completed' ? '🎉' : '⏳'}</span>
+              <strong style={{ fontSize: '13px', color: status.taskStatus === 'Completed' ? '#15803d' : '#1e40af' }}>
+                {status.taskStatus === 'Completed' ? 'Injeksi Data Selesai 100%' : 'Progres Injeksi Data ERP ESB'}
+              </strong>
+              <span style={{ fontSize: '12px', color: '#475569', background: '#fff', border: '1px solid #cbd5e1', padding: '1px 8px', borderRadius: '12px', fontWeight: '600' }}>
+                {status.batchProgress?.currentIndex || 0} / {status.batchProgress?.total || 0} Menu ({status.batchProgress?.percent || 0}%)
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', gap: '6px', fontSize: '11px', fontWeight: 'bold' }}>
+              <span style={{ color: '#15803d', background: '#dcfce7', border: '1px solid #86efac', padding: '2px 8px', borderRadius: '4px' }}>
+                ✓ {status.batchProgress?.successCount || 0} Selesai / Lengkap
+              </span>
+              {Boolean(status.batchProgress?.failedCount) && (
+                <span style={{ color: '#b91c1c', background: '#fee2e2', border: '1px solid #fca5a5', padding: '2px 8px', borderRadius: '4px' }}>
+                  ❌ {status.batchProgress.failedCount} Gagal
+                </span>
+              )}
+              {status.taskStatus === 'Running' && (
+                <span style={{ color: '#0369a1', background: '#e0f2fe', border: '1px solid #7dd3fc', padding: '2px 8px', borderRadius: '4px' }}>
+                  ⏳ Sisa: {Math.max(0, (status.batchProgress?.total || 0) - (status.batchProgress?.currentIndex || 0))} Menu
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Progress Bar Track & Fill */}
+          <div style={{ width: '100%', height: '10px', background: '#e2e8f0', borderRadius: '5px', overflow: 'hidden', marginBottom: '8px' }}>
+            <div
+              style={{
+                width: `${Math.min(100, Math.max(0, status.batchProgress?.percent || 0))}%`,
+                height: '100%',
+                background: status.taskStatus === 'Completed' ? '#16a34a' : 'linear-gradient(90deg, #3b82f6, #1d4ed8)',
+                transition: 'width 0.4s ease',
+              }}
+            />
+          </div>
+
+          {status.batchProgress?.currentMenuName && status.taskStatus !== 'Completed' && (
+            <div style={{ fontSize: '12px', color: '#1e40af', display: 'flex', alignItems: 'center', gap: '6px', background: '#dbeafe', padding: '4px 10px', borderRadius: '4px' }}>
+              <span>👉 Sedang memproses:</span>
+              <strong>
+                {status.batchProgress.currentMenuNo ? `#${status.batchProgress.currentMenuNo} - ` : ''}
+                {status.batchProgress.currentMenuName}
+              </strong>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Bagian Upload & Manajemen Antrean DB */}
       <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '12px', marginBottom: '14px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <strong>Antrean Menu di Database:</strong>
             <span className="badge badge-info">{targetMenus.length} Total Menu</span>
-            <span className="badge badge-success">{completedCount} Selesai</span>
-            <span className="badge badge-warning">{targetMenus.length - completedCount} Belum</span>
+            <span className="badge badge-success">✓ {completedCount} Sudah Selesai Di-inject</span>
+            <span className="badge badge-warning">⏳ {pendingCount} Belum Di-inject</span>
           </div>
 
           <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
@@ -464,6 +674,18 @@ export function ControlBar({
               {isUploading ? 'Menyimpan...' : '📂 Upload File JSON Penuh ke DB'}
               <input type="file" accept=".json,application/json" style={{ display: 'none' }} onChange={handleFileUpload} disabled={isUploading} />
             </label>
+
+            {completedCount > 0 && (
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: '5px 10px', fontSize: '12px', background: '#fff', borderColor: '#f59e0b', color: '#b45309', fontWeight: 'bold' }}
+                onClick={handleResetAllStatus}
+                title="Ubah status semua menu kembali menjadi Belum Di-inject untuk inject ulang dari awal"
+              >
+                🔄 Reset Semua Status (Belum Di-inject)
+              </button>
+            )}
 
             {targetMenus.length > 0 && (
               <button type="button" className="btn btn-danger" style={{ padding: '5px 10px', fontSize: '12px' }} onClick={handleClearAll}>
@@ -655,8 +877,8 @@ export function ControlBar({
         {targetMenus.length > 0 && (
           <div>
             {/* Bar Kontrol Seleksi Batch (Pilih / Kecualikan Menu) */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '6px 10px', borderRadius: '4px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '8px 12px', borderRadius: '4px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <strong style={{ fontSize: '12px', color: '#1e40af' }}>
                   📦 Pilihan Batch 1-Klik:
                 </strong>
@@ -668,26 +890,50 @@ export function ControlBar({
                     ({targetMenus.length - selectedBatchKeys.size} dikecualikan)
                   </span>
                 )}
+
+                {/* Pengaturan Opsional Mulai dari No Menu */}
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#fff', border: '1px solid #cbd5e1', padding: '2px 8px', borderRadius: '4px' }}>
+                  <span style={{ fontSize: '11px', fontWeight: 'bold', color: '#1e40af' }}>Loncat ke No:</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max={targetMenus.length || 999}
+                    placeholder="No..."
+                    value={startFromMenuNo}
+                    onChange={(e) => setStartFromMenuNo(e.target.value)}
+                    style={{ width: '58px', padding: '2px 5px', fontSize: '12px', borderRadius: '3px', border: '1px solid #94a3b8', textAlign: 'center', fontWeight: 'bold' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={!startFromMenuNo}
+                    style={{ padding: '2px 8px', fontSize: '11px', background: startFromMenuNo ? '#1d4ed8' : '#cbd5e1', color: '#fff', fontWeight: 'bold', border: 'none' }}
+                    onClick={() => handleSelectFromNumber(startFromMenuNo)}
+                    title="Pilih menu mulai dari nomor yang diketik ke bawah"
+                  >
+                    👉 Pilih ke Bawah
+                  </button>
+                </div>
               </div>
 
               <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn"
-                  style={{ padding: '2px 8px', fontSize: '11px', background: '#fff' }}
-                  onClick={handleSelectAllBatch}
-                  title="Pilih semua menu untuk diinjeksi"
+                  style={{ padding: '2px 8px', fontSize: '11px', background: '#fff', color: '#047857', borderColor: '#10b981', fontWeight: 'bold' }}
+                  onClick={handleSelectOnlyPendingBatch}
+                  title="Pilih otomatis semua menu yang statusnya masih Belum Di-inject"
                 >
-                  ✓ Pilih Semua
+                  ⏳ Pilih Belum Di-inject ({pendingCount})
                 </button>
                 <button
                   type="button"
                   className="btn"
-                  style={{ padding: '2px 8px', fontSize: '11px', background: '#fff', color: '#b45309', borderColor: '#f59e0b' }}
-                  onClick={handleSelectOnlyPendingBatch}
-                  title="Pilih hanya menu yang belum selesai dan kecualikan yang sudah selesai"
+                  style={{ padding: '2px 8px', fontSize: '11px', background: '#fff' }}
+                  onClick={handleSelectAllBatch}
+                  title="Pilih semua menu untuk diinjeksi ulang"
                 >
-                  🛡️ Kecualikan yg Selesai
+                  ✓ Pilih Semua ({targetMenus.length})
                 </button>
                 <button
                   type="button"
@@ -716,15 +962,16 @@ export function ControlBar({
                   checked={hideCompleted}
                   onChange={(e) => setHideCompleted(e.target.checked)}
                 />
-                Sembunyikan menu yang sudah selesai
+                Sembunyikan menu yang sudah di-inject / selesai ({completedCount})
               </label>
             </div>
 
             {/* List Menu di Database */}
-            <div style={{ maxHeight: '200px', overflowY: 'auto', border: '1px solid #cbd5e1', borderRadius: '4px', background: '#fff' }}>
+            <div style={{ maxHeight: '230px', overflowY: 'auto', border: '1px solid #cbd5e1', borderRadius: '4px', background: '#fff' }}>
               {filteredMenus.map((m) => {
                 const isSelected = selectedKey === m.menu_key;
                 const isCheckedForBatch = selectedBatchKeys.has(m.menu_key);
+                const isDone = m.isCompleted;
 
                 return (
                   <div
@@ -735,8 +982,8 @@ export function ControlBar({
                       fontSize: '12px',
                       cursor: 'pointer',
                       borderBottom: '1px solid #f1f5f9',
-                      background: isSelected ? '#dbeafe' : !isCheckedForBatch ? '#f8fafc' : '#fff',
-                      opacity: !isCheckedForBatch ? 0.78 : 1,
+                      background: isSelected ? '#dbeafe' : isDone ? '#f0fdf4' : !isCheckedForBatch ? '#f8fafc' : '#fff',
+                      opacity: !isCheckedForBatch ? 0.75 : 1,
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
@@ -762,13 +1009,61 @@ export function ControlBar({
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', overflow: 'hidden', flexWrap: 'wrap' }}>
                         <span
                           style={{
-                            textDecoration: m.isCompleted ? 'line-through' : 'none',
-                            color: m.isCompleted ? '#94a3b8' : !isCheckedForBatch ? '#64748b' : '#1f2937',
+                            textDecoration: isDone ? 'line-through' : 'none',
+                            color: isDone ? '#15803d' : !isCheckedForBatch ? '#64748b' : '#1f2937',
                             fontWeight: isSelected ? 'bold' : isCheckedForBatch ? '600' : 'normal',
                           }}
                         >
                           {m.menu_no ? `#${m.menu_no} - ` : ''}{m.menu_name}
                         </span>
+
+                        {isDone ? (
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              background: '#dcfce7',
+                              color: '#15803d',
+                              border: '1px solid #86efac',
+                              padding: '1px 6px',
+                              borderRadius: '3px',
+                              fontWeight: 'bold',
+                            }}
+                            title="Status data menu ini di database: Sudah Selesai Di-inject"
+                          >
+                            ✓ Sudah Selesai Di-inject
+                          </span>
+                        ) : m.menuData?.lastInjectStatus === 'Failed' ? (
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              background: '#fee2e2',
+                              color: '#b91c1c',
+                              border: '1px solid #fca5a5',
+                              padding: '1px 6px',
+                              borderRadius: '3px',
+                              fontWeight: 'bold',
+                            }}
+                            title="Percobaan inject terakhir gagal — masih berstatus Belum Di-inject"
+                          >
+                            ⚠️ Gagal (Belum Selesai)
+                          </span>
+                        ) : (
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              background: '#fef3c7',
+                              color: '#b45309',
+                              border: '1px solid #fde68a',
+                              padding: '1px 6px',
+                              borderRadius: '3px',
+                              fontWeight: 'bold',
+                            }}
+                            title="Menu ini belum selesai di-inject"
+                          >
+                            ⏳ Belum Di-inject
+                          </span>
+                        )}
+
                         {(m.menuData?.namaSystem || m.menuData?.systemName) && (
                           <span style={{ fontSize: '10px', color: '#1d4ed8', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '1px 5px', borderRadius: '3px' }} title="Nama acuan pencarian di sistem ESB">
                             Sistem: {m.menuData.namaSystem || m.menuData.systemName}
@@ -782,6 +1077,24 @@ export function ControlBar({
 
                     {/* Kolom Kanan: Status Seleksi Batch & Selesai & Hapus */}
                     <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        onClick={(e) => handleSetStartHere(e, m)}
+                        style={{
+                          fontSize: '10px',
+                          padding: '2px 6px',
+                          borderRadius: '3px',
+                          border: '1px solid #93c5fd',
+                          background: '#eff6ff',
+                          color: '#1d4ed8',
+                          cursor: 'pointer',
+                          fontWeight: 'bold',
+                        }}
+                        title={`Mulai 1-Klik Inject All dari menu #${m.menu_no || ''} ke bawah`}
+                      >
+                        ▶️ Mulai dari sini
+                      </button>
+
                       {!isCheckedForBatch ? (
                         <span
                           style={{ fontSize: '10px', background: '#fef3c7', color: '#b45309', border: '1px solid #f59e0b', padding: '1px 6px', borderRadius: '3px', fontWeight: 'bold' }}
@@ -806,13 +1119,14 @@ export function ControlBar({
                           padding: '1px 6px',
                           borderRadius: '3px',
                           border: '1px solid #cbd5e1',
-                          background: m.isCompleted ? '#f0fdf4' : '#fff',
-                          color: m.isCompleted ? '#15803d' : '#64748b',
+                          background: isDone ? '#dcfce7' : '#fff',
+                          color: isDone ? '#15803d' : '#64748b',
+                          fontWeight: isDone ? 'bold' : 'normal',
                           cursor: 'pointer',
                         }}
-                        title="Klik untuk mengubah status selesai/belum selesai"
+                        title="Klik untuk mengubah status data antara Sudah Selesai Di-inject / Belum Di-inject"
                       >
-                        {m.isCompleted ? '✓ Selesai' : 'Belum'}
+                        {isDone ? '✓ Sudah Selesai Di-inject' : 'Tandai Selesai'}
                       </button>
 
                       {isSelected && <span style={{ color: '#2563eb', fontWeight: 'bold', fontSize: '11px' }}>Aktif</span>}
@@ -915,10 +1229,50 @@ export function ControlBar({
           }}
         >
           {isRunning
-            ? '⏳ Sedang Berjalan...'
+            ? `⏳ Sedang Berjalan (${status.batchProgress?.currentIndex || 0}/${status.batchProgress?.total || selectedBatchKeys.size})...`
             : isDryRun
-            ? `🔍 1-Klik Dry Run (${selectedBatchKeys.size} Menu Terpilih)`
-            : `🚀 1-KLIK INJECT ALL (${selectedBatchKeys.size} MENU TERPILIH)`}
+            ? `🔍 1-Klik Dry Run (${selectedBatchKeys.size} Menu)`
+            : `🚀 1-KLIK INJECT (${selectedBatchKeys.size} MENU TERPILIH)`}
+        </button>
+
+        {/* Tombol Pilih Otomatis Menu yang Belum Di-inject */}
+        <button
+          type="button"
+          className="btn"
+          onClick={handleSelectOnlyPendingBatch}
+          disabled={isRunning || pendingCount === 0}
+          style={{
+            padding: '8px 12px',
+            fontSize: '12px',
+            background: '#ecfdf5',
+            border: '1px solid #10b981',
+            color: '#047857',
+            fontWeight: 'bold',
+          }}
+          title="Pilih semua menu yang status datanya masih Belum Di-inject"
+        >
+          ⏳ Pilih yg Belum Di-inject ({pendingCount})
+        </button>
+
+        {/* Tombol Pilih Semua dari #1 */}
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setStartFromMenuNo('');
+            handleSelectAllBatch();
+          }}
+          disabled={!isReady || isRunning}
+          style={{
+            padding: '8px 12px',
+            fontSize: '12px',
+            background: '#fff',
+            border: '1px solid #cbd5e1',
+            color: '#475569',
+          }}
+          title="Pilih seluruh menu untuk inject ulang dari awal (#1)"
+        >
+          🔄 Pilih Semua Menu
         </button>
 
         {/* Tombol Injeksi Hanya Menu yang Aktif */}
