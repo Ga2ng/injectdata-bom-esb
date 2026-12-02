@@ -1,6 +1,7 @@
 import { log } from '../events/eventBus.js';
 import { getExcludedMaterialsList } from '../database/db.js';
 import { dismissOkPopup, ensureLastPendingQtyIntact, typeQtyValue } from './popupHelpers.js';
+import { convertQtyBetweenUnits, evaluateBomCostSpike, readBomCostTotal } from './uomAndCostGuard.js';
 
 function checkAbort(signal) {
   if (signal?.aborted) {
@@ -409,32 +410,48 @@ async function selectStrictItemFromModal(page, allowedExactNames, targetUnit) {
         continue;
       }
 
-      // Jika NAMA SUDAH SAMA PERSIS, skor hanya untuk memilih satuan terkecil yang paling tepat
+      // Jika NAMA SUDAH SAMA PERSIS, pilih satuan yang paling kompatibel dengan satuan HPP JSON
       let unitScore = 100;
-      const isPackagedUom =
-        returnUomName.includes('@') ||
-        returnUomName.includes('PACK') ||
+      const isBulkWarehouseUom =
         returnUomName.includes('CART') ||
-        returnUomName.includes('DRG') ||
         returnUomName.includes('JIRIGEN') ||
         returnUomName.includes('PAIL') ||
+        returnUomName.includes('DRG') ||
         returnUomName.includes('SLOP') ||
         returnUomName.includes('BOX') ||
-        returnUomName.includes('KRAT');
+        returnUomName.includes('KRAT') ||
+        returnUomName.includes('PACK');
 
-      if (isPackagedUom) {
-        unitScore -= 80;
+      if (isBulkWarehouseUom) {
+        unitScore -= 90;
       }
 
+      const prefIsMetric = ['GR', 'GRAM', 'KG', 'ML', 'L', 'LTR'].includes(prefUnitUpper);
+      const esbIsMetric = ['GR', 'GRAM', 'KG', 'ML', 'L', 'LTR'].includes(returnUomName);
+      const hasMatchingAtUnit =
+        prefUnitUpper &&
+        returnUomName.includes('@') &&
+        (returnUomName.includes(prefUnitUpper) || (prefUnitUpper === 'GR' && returnUomName.includes('GRAM')));
+
       if (prefUnitUpper && returnUomName === prefUnitUpper) {
-        unitScore += 50;
+        unitScore += 80;
       } else if (
         (prefUnitUpper === 'GR' && returnUomName === 'GRAM') ||
         (prefUnitUpper === 'GRAM' && returnUomName === 'GR')
       ) {
+        unitScore += 75;
+      } else if (hasMatchingAtUnit && !isBulkWarehouseUom) {
+        // Contoh: HPP 30 GR dan di ESB ada "PORSI @30 GR" -> bisa dikonversi tepat!
+        unitScore += 55;
+      } else if (prefIsMetric && esbIsMetric) {
         unitScore += 45;
-      } else if (BASE_UNITS.has(returnUomName)) {
-        unitScore += 30;
+      } else if (!prefIsMetric && !esbIsMetric && BASE_UNITS.has(returnUomName)) {
+        unitScore += 35;
+      } else if (returnUomName.includes('@')) {
+        unitScore -= 40;
+      } else if (prefIsMetric !== esbIsMetric) {
+        // Penalti bila HPP gram/ml tapi opsi ESB ini PCS/PORSI tanpa @ (agar mendahulukan opsi GR bila ada)
+        unitScore -= 35;
       }
 
       if (returnSubCategory === 'PASAR' || returnCategory === 'PASAR') {
@@ -501,7 +518,11 @@ export async function getExistingBomItemsFromPage(page) {
         const tds = Array.from(tr.querySelectorAll('td'));
         for (const td of tds) {
           const txt = td.innerText ? td.innerText.trim() : '';
-          if (['GR', 'GRAM', 'ML', 'PCS', 'PORSI', 'PINCH', 'LEMBAR', 'BUTIR', 'SLICE'].includes(txt.toUpperCase())) {
+          const up = txt.toUpperCase();
+          if (
+            ['GR', 'GRAM', 'KG', 'ML', 'L', 'LTR', 'PCS', 'PORSI', 'PINCH', 'LEMBAR', 'BUTIR', 'SLICE', 'PACK', 'SASET', 'HELAI'].includes(up) ||
+            /^(PORSI|PACK|PCS|BOX|BOTOL|SASET)\s*@/i.test(txt)
+          ) {
             webUom = txt;
             break;
           }
@@ -765,10 +786,23 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
     );
   }
 
-  // 3. SCAN SELURUH BAHAN YANG SUDAH ADA DI TBODY (TERMASUK ROW ID & QTY)
+  // 3. SCAN SELURUH BAHAN YANG SUDAH ADA DI TBODY & BACA TOTAL COST AWAL (#msbomheadform-bomcosttotal)
   const existingItemsOnPage = await getExistingBomItemsFromPage(page);
   const existingSummaryStr = existingItemsOnPage.map((i) => `${i.name} (Qty: ${i.qty ?? '-'} ${i.uom || ''})`.trim()).join(', ');
   log('INFO', 'inject_scan', `[SCAN TBODY] Terdeteksi ${existingItemsOnPage.length} bahan yang sudah tersimpan di web: ${existingSummaryStr || '-'}`);
+
+  const initialCostState = await readBomCostTotal(page);
+  const initialEsbCost = initialCostState.initialAttrCost || initialCostState.currentCost || 0;
+  const jsonSumCost = ingredients.reduce((acc, item) => acc + (Number(item.harga) || 0), 0);
+  const jsonTotalCost = Number(menuData.totalCost) || jsonSumCost || 0;
+
+  if (initialCostState.found) {
+    log(
+      'INFO',
+      'inject_cost_baseline',
+      `[CEK HPP AWAL] BOM Cost ESB (#msbomheadform-bomcosttotal): Rp ${Math.round(initialEsbCost).toLocaleString('id-ID')} | HPP JSON: Rp ${Math.round(jsonTotalCost).toLocaleString('id-ID')}`
+    );
+  }
 
   // Deteksi bila di web ESB sebelumnya sudah ada duplikat baris bahan yang sama
   const duplicateWebItems = [];
@@ -833,13 +867,16 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
       const webQty = matchedWebItem.qty;
       const webUom = matchedWebItem.uom || targetUnit;
 
-      let isQtySame = true;
-      if (webQty !== null && targetQty !== undefined && targetQty !== null) {
-        isQtySame = Math.abs(Number(webQty) - Number(targetQty)) < 0.0001;
-      }
+      // Cek kesesuaian & konversi satuan antara HPP JSON vs satuan eksisting di ESB
+      const unitConv = convertQtyBetweenUnits(targetQty, targetUnit, matchedWebItem.uom || targetUnit);
 
-      if (isQtySame) {
-        log('INFO', 'inject_recheck_qty_match', `[RECHECK QTY SESUAI] "${itemName}" (di ESB: "${matchedWebItem.name}"): Qty ESB ${webQty} == Target JSON ${targetQty} ${targetUnit}`);
+      if (!unitConv.ok) {
+        // MENTOK TIDAK BISA DIKONVERSI (contoh: di ESB 1 PCS, di HPP 30 GR) -> BIARKAN PATOKAN ESB, JANGAN DIEDIT!
+        log(
+          'WARNING',
+          'inject_keep_esb_uom',
+          `[PATOKAN ESB DIPERTAHANKAN] "${itemName}": Di ESB "${webQty} ${webUom}" vs HPP "${targetQty} ${targetUnit}" (${unitConv.reason}). Tidak diedit agar harga tidak melonjak!`
+        );
         report.skippedIngredients.push({
           bahan: itemName,
           gramasi: targetQty,
@@ -847,13 +884,37 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
           webQty,
           webUom,
           isQtySame: true,
-          alasan: `Qty Sesuai: ${webQty} ${targetUnit}`,
+          alasan: `Patokan ESB dipertahankan (${webQty} ${webUom}) — beda satuan dengan HPP (${targetQty} ${targetUnit})`,
+        });
+        continue;
+      }
+
+      const effectiveTargetQty = unitConv.convertedQty;
+      let isQtySame = true;
+      if (webQty !== null && effectiveTargetQty !== undefined && effectiveTargetQty !== null) {
+        isQtySame = Math.abs(Number(webQty) - Number(effectiveTargetQty)) < 0.0001;
+      }
+
+      if (isQtySame) {
+        const convInfo = unitConv.mode === 'converted' ? ` (${unitConv.note})` : '';
+        log('INFO', 'inject_recheck_qty_match', `[RECHECK QTY SESUAI] "${itemName}" (di ESB: "${matchedWebItem.name}"): Qty ESB ${webQty} ${webUom} == Target ${effectiveTargetQty} ${webUom}${convInfo}`);
+        report.skippedIngredients.push({
+          bahan: itemName,
+          gramasi: targetQty,
+          satuan: targetUnit,
+          webQty,
+          webUom,
+          isQtySame: true,
+          alasan: `Qty Sesuai: ${webQty} ${webUom}${convInfo}`,
         });
       } else {
         report.hasQtyMismatch = true;
-        log('WARNING', 'inject_recheck_qty_diff', `[PERLU EDIT GRAMASI] "${itemName}" (di ESB: "${matchedWebItem.name}"): Qty ESB ${webQty} ${webUom} != Target JSON ${targetQty} ${targetUnit}. Akan diperbaiki...`);
+        const convInfo = unitConv.mode === 'converted' ? ` [ Hasil konversi dari ${targetQty} ${targetUnit} ]` : '';
+        log('WARNING', 'inject_recheck_qty_diff', `[PERLU EDIT GRAMASI] "${itemName}" (di ESB: "${matchedWebItem.name}"): Qty ESB ${webQty} ${webUom} != Target ${effectiveTargetQty} ${webUom}${convInfo}. Akan diperbaiki...`);
         itemsToUpdate.push({
           ...ing,
+          convertedTargetQty: effectiveTargetQty,
+          conversionNote: unitConv.note || '',
           oldWebQty: webQty,
           webUom,
           matchedWebItem,
@@ -912,14 +973,15 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
 
       const itemToUp = itemsToUpdate[uIdx];
       const ingName = itemToUp.bahan;
-      const newQty = itemToUp.gramasi ?? itemToUp.qty;
+      const newQty = itemToUp.convertedTargetQty ?? itemToUp.gramasi ?? itemToUp.qty;
       const ingUnit = (itemToUp.satuan || itemToUp.unit || '').trim().toUpperCase();
       const oldQty = itemToUp.oldWebQty;
       const targetRowId = itemToUp.matchedWebItem.rowId;
       const copiedEsbName = itemToUp.matchedWebItem.name;
       const copiedEsbUom = itemToUp.matchedWebItem.uom || ingUnit;
+      const costBeforeEdit = await readBomCostTotal(page);
 
-      log('INFO', 'inject_editing_item', `[EDIT ${uIdx + 1}/${itemsToUpdate.length}] Memperbaiki "${copiedEsbName}" (JSON: "${ingName}"): Qty lama ${oldQty} -> Qty baru ${newQty} ${ingUnit}...`);
+      log('INFO', 'inject_editing_item', `[EDIT ${uIdx + 1}/${itemsToUpdate.length}] Memperbaiki "${copiedEsbName}" (JSON: "${ingName}"): Qty lama ${oldQty} -> Qty baru ${newQty} (${copiedEsbUom})...`);
 
       try {
         const triggerEditRowBrowse = async (attempt) => {
@@ -1015,11 +1077,58 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
           throw new Error(`Verifikasi nilai Qty gagal (tertulis: "${verified.actualVal}", seharusnya: "${newQty}").`);
         }
 
+        // CEK LONJAKAN HARGA DI #msbomheadform-bomcosttotal SETELAH EDIT QTY!
+        await sleep(600, signal);
+        const costAfterEdit = await readBomCostTotal(page);
+        if (costBeforeEdit.found && costAfterEdit.found) {
+          const spikeCheck = evaluateBomCostSpike({
+            costBefore: costBeforeEdit.currentCost,
+            costAfter: costAfterEdit.currentCost,
+            initialEsbCost,
+            jsonTotalCost,
+            jsonItemCost: itemToUp.harga,
+          });
+
+          if (spikeCheck.isSpike) {
+            // ROLLBACK OTOMATIS KE NILAI ESB SEMULA (oldQty)!
+            log(
+              'WARNING',
+              'inject_edit_cost_rollback',
+              `[PROTEKSI LONJAKAN HPP] Edit "${copiedEsbName}" (${oldQty} -> ${newQty} ${copiedEsbUom}) dibatalkan karena ${spikeCheck.reason}. Mengembalikan ke patokan ESB (${oldQty} ${copiedEsbUom})!`
+            );
+            if ((await qtyLoc.count()) > 0) {
+              await typeQtyValue(qtyLoc, oldQty);
+            }
+            await page.evaluate(({ rowId, revertQty }) => {
+              const tr = document.getElementById(rowId);
+              const q = tr && tr.querySelector('input.bomDetailQty, input[name*="[qty]"], input[name*="Qty"]');
+              if (q) {
+                q.value = String(revertQty);
+                q.dispatchEvent(new Event('input', { bubbles: true }));
+                q.dispatchEvent(new Event('change', { bubbles: true }));
+                q.dispatchEvent(new Event('blur', { bubbles: true }));
+              }
+            }, { rowId: targetRowId, revertQty: oldQty }).catch(() => null);
+
+            report.skippedIngredients.push({
+              bahan: ingName,
+              gramasi: itemToUp.gramasi ?? itemToUp.qty,
+              satuan: ingUnit,
+              webQty: oldQty,
+              webUom: copiedEsbUom,
+              isQtySame: true,
+              alasan: `Dikembalikan ke patokan ESB (${oldQty} ${copiedEsbUom}) karena edit memicu lonjakan harga`,
+            });
+            await sleep(500, signal);
+            continue;
+          }
+        }
+
         report.updatedIngredients.push({
           bahan: ingName,
           oldQty,
           newQty,
-          satuan: ingUnit || copiedEsbUom,
+          satuan: copiedEsbUom || ingUnit,
           status: 'Sukses Diperbarui',
         });
 
@@ -1256,29 +1365,93 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
         continue;
       }
 
-      // 6c. ISI KOLOM QTY SESUAI GRAMASI JSON
-      log('INFO', 'inject_fill_qty', `Memasukkan Gramasi Qty: ${ingQty} untuk "${selectResult.chosenProduct}"...`);
+      // 6c. CEK KONVERSI SATUAN & ISI KOLOM QTY DENGAN PENGAWALAN #msbomheadform-bomcosttotal
+      const addConv = convertQtyBetweenUnits(ingQty, ingUnit, selectResult.chosenUom || ingUnit);
+      if (!addConv.ok) {
+        // Contoh: di HPP JSON 30 GR tapi di ESB hanya ada satuan PCS/PORSI tanpa @ -> JANGAN masukkan 30 PCS!
+        await page.evaluate(() => {
+          const pInput = document.querySelector('input.bomDetailProductNameInput');
+          const idInput = document.querySelector('input.bomDetailProductDetailIdInput, input[name*="productDetailIdInput"]');
+          const qInput = document.querySelector('input.bomDetailQtyInput, input[name*="QtyInput"]');
+          if (pInput) pInput.value = '';
+          if (idInput) idInput.value = '';
+          if (qInput) qInput.value = '';
+        }).catch(() => null);
+
+        const msgUnconv = `Bahan "${ingName}" batal diinput karena beda satuan ekstrem yang tidak bisa dikonversi aman: HPP (${ingQty} ${ingUnit}) vs ESB (${selectResult.chosenUom}) — dicegah agar tidak salah gramasi / HPP melonjak.`;
+        log('WARNING', 'inject_add_uom_incompatible', `[CEGAH SALAH SATUAN] ${msgUnconv}`);
+        report.failedIngredients.push({
+          bahan: ingName,
+          gramasi: ingQty,
+          satuan: ingUnit,
+          error: msgUnconv,
+        });
+        continue;
+      }
+
+      const finalAddQty = addConv.convertedQty;
+      const costBeforeAdd = await readBomCostTotal(page);
+      const convLabel = addConv.mode === 'converted' ? ` (hasil konversi dari ${ingQty} ${ingUnit})` : '';
+      log('INFO', 'inject_fill_qty', `Memasukkan Qty: ${finalAddQty} ${selectResult.chosenUom || ingUnit}${convLabel} untuk "${selectResult.chosenProduct}"...`);
 
       const qtyInput = page.locator('input.bomDetailQtyInput, input[name*="QtyInput"]').first();
       await qtyInput.waitFor({ state: 'visible', timeout: 10000 });
-      await typeQtyValue(qtyInput, ingQty);
+      await typeQtyValue(qtyInput, finalAddQty);
+
+      // Cek apakah pengisian bahan baru ini memicu lonjakan harga 2-3x lipat di #msbomheadform-bomcosttotal
+      await sleep(600, signal);
+      const costAfterAdd = await readBomCostTotal(page);
+      if (costBeforeAdd.found && costAfterAdd.found) {
+        const addSpike = evaluateBomCostSpike({
+          costBefore: costBeforeAdd.currentCost,
+          costAfter: costAfterAdd.currentCost,
+          initialEsbCost,
+          jsonTotalCost,
+          jsonItemCost: ing.harga,
+        });
+
+        if (addSpike.isSpike) {
+          await page.evaluate(() => {
+            const pInput = document.querySelector('input.bomDetailProductNameInput');
+            const idInput = document.querySelector('input.bomDetailProductDetailIdInput, input[name*="productDetailIdInput"]');
+            const qInput = document.querySelector('input.bomDetailQtyInput, input[name*="QtyInput"]');
+            if (pInput) pInput.value = '';
+            if (idInput) idInput.value = '';
+            if (qInput) {
+              qInput.value = '';
+              qInput.dispatchEvent(new Event('input', { bubbles: true }));
+              qInput.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          }).catch(() => null);
+
+          const spikeMsg = `Input "${selectResult.chosenProduct}" (${finalAddQty} ${selectResult.chosenUom}) dibatalkan otomatis karena memicu lonjakan HPP: ${addSpike.reason}`;
+          log('WARNING', 'inject_add_cost_spike_abort', `[PROTEKSI LONJAKAN HPP] ${spikeMsg}`);
+          report.failedIngredients.push({
+            bahan: ingName,
+            gramasi: ingQty,
+            satuan: ingUnit,
+            error: spikeMsg,
+          });
+          continue;
+        }
+      }
 
       inputRowHasPendingValidItem = true;
-      pendingQty = ingQty;
+      pendingQty = finalAddQty;
       existingItemsOnPage.push({
         rowId: `added_${index}`,
         name: selectResult.chosenProduct,
-        qty: ingQty,
+        qty: finalAddQty,
         uom: selectResult.chosenUom || ingUnit,
       });
       report.addedIngredients.push({
         bahan: ingName,
         chosenEsbName: selectResult.chosenProduct,
-        gramasi: ingQty,
+        gramasi: finalAddQty,
         satuan: selectResult.chosenUom || ingUnit,
       });
 
-      log('SUCCESS', 'inject_added', `[ADDED TEPAT] Bahan "${selectResult.chosenProduct}" (${selectResult.chosenUom || ingUnit}) berhasil diisi Qty: ${ingQty}.`);
+      log('SUCCESS', 'inject_added', `[ADDED TEPAT] Bahan "${selectResult.chosenProduct}" (${selectResult.chosenUom || ingUnit}) berhasil diisi Qty: ${finalAddQty}${convLabel}.`);
     } catch (err) {
       if (err.name === 'AbortError' || signal?.aborted) {
         throw err;
@@ -1322,6 +1495,30 @@ export async function injectBomMenu(page, menuData, signal, options = {}) {
     await sleep(800, signal);
     if (inputRowHasPendingValidItem) {
       await ensureLastPendingQtyIntact(page, pendingQty);
+    }
+
+    // PENGECEKAN TERAKHIR #msbomheadform-bomcosttotal TEPAT SEBELUM KLIK SAVE!
+    const finalCostCheck = await readBomCostTotal(page);
+    if (finalCostCheck.found) {
+      const totalSpike = evaluateBomCostSpike({
+        costBefore: initialEsbCost,
+        costAfter: finalCostCheck.currentCost,
+        initialEsbCost,
+        jsonTotalCost,
+        jsonItemCost: 0,
+      });
+
+      if (totalSpike.isSpike) {
+        throw new Error(
+          `PROTEKSI HPP AKTIF — BATAL SAVE MENU: ${totalSpike.reason}. Perubahan dibatalkan agar HPP di ESB tidak rusak!`
+        );
+      }
+
+      log(
+        'INFO',
+        'inject_cost_verified',
+        `[VERIFIKASI HPP AMAN] #msbomheadform-bomcosttotal = Rp ${Math.round(finalCostCheck.currentCost).toLocaleString('id-ID')} (Awal ESB: Rp ${Math.round(initialEsbCost).toLocaleString('id-ID')} | HPP JSON: Rp ${Math.round(jsonTotalCost).toLocaleString('id-ID')}). Lanjut Save...`
+      );
     }
 
     const saveBtn = page.locator('#btnSave, button[type="submit"]:has(i.glyphicon-save)').first();
